@@ -1,207 +1,160 @@
 import os
-import json
 import time
-import urllib.request
-import urllib.parse
-from datetime import datetime
+import requests
+import pandas as pd
+import yfinance as yf
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 SYMBOL = "XAUUSD=X"
-INTERVAL = "15m"
-CHAT_IDS = set()
-LAST_SIGNAL = None
-LAST_CANDLE = None
-LAST_UPDATE = 0
+STATE_FILE = "bot_state.json"
 
+def tg(method, payload):
+    if not TOKEN:
+        print("TELEGRAM_BOT_TOKEN is not set")
+        return None
+    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    try:
+        r = requests.post(url, json=payload, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        print("Telegram error:", exc)
+        return None
 
-def api(url, data=None):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if data is not None:
-        data = urllib.parse.urlencode(data).encode()
-    req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read())
+def load_state():
+    import json
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"offset": 0, "chat_ids": [], "last_signal": None}
 
+def save_state(state):
+    import json
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
 
-def telegram(method, data=None):
-    return api(
-        f"https://api.telegram.org/bot{TOKEN}/{method}",
-        data or {}
-    )
+def fetch_candles():
+    df = yf.download(SYMBOL, period="5d", interval="15m", auto_adjust=False, progress=False)
+    if df is None or df.empty:
+        raise RuntimeError("No market data returned")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.dropna(subset=["High", "Low", "Close"])
+    return df
 
-
-def send(chat_id, message):
-    telegram("sendMessage", {
-        "chat_id": chat_id,
-        "text": message
-    })
-
-
-def market():
-    url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
-        + urllib.parse.quote(SYMBOL, safe="")
-        + "?range=5d&interval=15m"
-    )
-    result = api(url)["chart"]["result"][0]
-    q = result["indicators"]["quote"][0]
-
-    candles = []
-    for i, t in enumerate(result["timestamp"]):
-        values = [q[k][i] for k in ("open", "high", "low", "close")]
-        if all(v is not None for v in values):
-            candles.append({
-                "time": t,
-                "open": float(values[0]),
-                "high": float(values[1]),
-                "low": float(values[2]),
-                "close": float(values[3])
-            })
-
-    if len(candles) < 60:
-        raise ValueError("Insufficient market data")
-
-    return candles[:-1]
-
-
-def ema(values, period):
-    alpha = 2 / (period + 1)
-    current = sum(values[:period]) / period
-    result = [None] * (period - 1) + [current]
-
-    for value in values[period:]:
-        current = alpha * value + (1 - alpha) * current
-        result.append(current)
-
-    return result
-
-
-def atr(candles, period=14):
-    tr = []
-    for i in range(1, len(candles)):
-        c = candles[i]
-        p = candles[i - 1]
-        tr.append(max(
-            c["high"] - c["low"],
-            abs(c["high"] - p["close"]),
-            abs(c["low"] - p["close"])
-        ))
-    return sum(tr[-period:]) / period
-
-
-def analyze():
-    candles = market()
-    closes = [c["close"] for c in candles]
-
-    e20 = ema(closes, 20)
-    e50 = ema(closes, 50)
-    volatility = atr(candles)
-
-    previous_fast = e20[-2]
-    previous_slow = e50[-2]
-    current_fast = e20[-1]
-    current_slow = e50[-1]
+def analyze(df):
+    # Confirmed pivots: two candles on each side. The latest two candles are excluded
+    # to avoid treating an unfinished candle as a confirmed swing.
+    d = df.iloc[:-1].copy()
+    highs, lows = [], []
+    for i in range(2, len(d) - 2):
+        h = float(d["High"].iloc[i])
+        l = float(d["Low"].iloc[i])
+        if h >= float(d["High"].iloc[i-2:i+3].max()):
+            highs.append((d.index[i], h))
+        if l <= float(d["Low"].iloc[i-2:i+3].min()):
+            lows.append((d.index[i], l))
+    if not highs or not lows:
+        raise RuntimeError("Not enough confirmed swing data")
+    last_high = highs[-1][1]
+    last_low = lows[-1][1]
+    close = float(d["Close"].iloc[-1])
+    previous = float(d["Close"].iloc[-2])
+    atr = (d["High"] - d["Low"]).rolling(14).mean().iloc[-1]
+    atr = float(atr) if pd.notna(atr) else (last_high - last_low) / 2
+    buffer = max(atr * 0.15, 0.01)
 
     signal = None
-
-    if previous_fast <= previous_slow and current_fast > current_slow:
+    entry = sl = tp1 = tp2 = None
+    # Signal only after a fully closed 15m candle closes beyond a confirmed swing.
+    if previous <= last_high and close > last_high:
         signal = "BUY"
-    elif previous_fast >= previous_slow and current_fast < current_slow:
+        entry = close
+        sl = min(last_low, entry - max(atr, buffer))
+    elif previous >= last_low and close < last_low:
         signal = "SELL"
+        entry = close
+        sl = max(last_high, entry + max(atr, buffer))
 
-    price = closes[-1]
+    if signal:
+        risk = abs(entry - sl)
+        tp1 = entry + risk * 1.5 if signal == "BUY" else entry - risk * 1.5
+        tp2 = entry + risk * 2.0 if signal == "BUY" else entry - risk * 2.0
 
     return {
-        "price": price,
-        "ema20": current_fast,
-        "ema50": current_slow,
-        "atr": volatility,
-        "signal": signal,
-        "time": candles[-1]["time"]
+        "price": close, "high": last_high, "low": last_low,
+        "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
+        "atr": atr, "candle_time": str(d.index[-1])
     }
 
+def fmt(x):
+    return "—" if x is None else f"{x:.2f}"
 
-def signal_text(d):
-    buy = d["signal"] == "BUY"
-
-    stop = d["price"] - 1.5 * d["atr"] if buy else d["price"] + 1.5 * d["atr"]
-    target = d["price"] + 2 * d["atr"] if buy else d["price"] - 2 * d["atr"]
-
-    return (
-        "GOLD SIGNAL\n\n"
-        + ("BUY - خرید" if buy else "SELL - فروش")
-        + f"\nEntry: {d['price']:.2f}"
-        + f"\nStop Loss: {stop:.2f}"
-        + f"\nTake Profit: {target:.2f}"
-        + f"\nEMA20: {d['ema20']:.2f}"
-        + f"\nEMA50: {d['ema50']:.2f}"
-        + f"\nATR: {d['atr']:.2f}"
-        + "\nTimeframe: 15m"
-        + "\nSource: Yahoo Finance"
+def report(a):
+    msg = (
+        "XAUUSD | تایم‌فریم ۱۵ دقیقه\n"
+        f"قیمت آخرین کندل بسته‌شده: {fmt(a['price'])}\n"
+        f"آخرین سقف معتبر: {fmt(a['high'])}\n"
+        f"آخرین کف معتبر: {fmt(a['low'])}\n"
+        f"ATR تقریبی: {fmt(a['atr'])}\n"
+        f"وضعیت: {a['signal'] or 'فعلاً بدون سیگنال'}"
     )
+    if a["signal"]:
+        msg += (
+            f"\nورود: {fmt(a['entry'])}"
+            f"\nحد ضرر: {fmt(a['sl'])}"
+            f"\nهدف ۱: {fmt(a['tp1'])}"
+            f"\nهدف ۲: {fmt(a['tp2'])}"
+        )
+    msg += "\n\nداده Yahoo Finance ممکن است با قیمت Hivax اختلاف داشته باشد. سیگنال تضمین سود نیست."
+    return msg
 
+def handle_updates(state):
+    if not TOKEN:
+        return
+    result = tg("getUpdates", {"offset": state["offset"] + 1, "timeout": 1})
+    if not result or not result.get("ok"):
+        return
+    for update in result.get("result", []):
+        state["offset"] = update["update_id"]
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        chat_id = chat.get("id")
+        text = message.get("text", "").strip()
+        if not chat_id:
+            continue
+        if chat_id not in state["chat_ids"]:
+            state["chat_ids"].append(chat_id)
+        if text in ("/start", "/status", "/price"):
+            try:
+                a = analyze(fetch_candles())
+                tg("sendMessage", {"chat_id": chat_id, "text": report(a)})
+            except Exception as exc:
+                tg("sendMessage", {"chat_id": chat_id, "text": f"خطا در دریافت داده: {exc}"})
+    save_state(state)
 
 def main():
-    global LAST_UPDATE, LAST_SIGNAL, LAST_CANDLE
-
     if not TOKEN:
-        raise ValueError("Telegram token missing")
-
-    print("Hivax Gold Signal Bot started")
-
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN environment variable first.")
+    state = load_state()
+    print("Hivax Gold Signal Bot started.")
     while True:
+        handle_updates(state)
         try:
-            updates = telegram("getUpdates", {
-                "offset": LAST_UPDATE,
-                "timeout": 10
-            })
-
-            for update in updates.get("result", []):
-                LAST_UPDATE = update["update_id"] + 1
-                msg = update.get("message", {})
-                chat_id = msg.get("chat", {}).get("id")
-                command = msg.get("text", "")
-
-                if not chat_id:
-                    continue
-
-                if command == "/start":
-                    CHAT_IDS.add(chat_id)
-                    send(chat_id,
-                         "Gold Signal Bot Active\n"
-                         "/status - Bot status\n"
-                         "/price - Market analysis")
-
-                elif command == "/status":
-                    send(chat_id, "Bot is running. Market: Yahoo Finance.")
-
-                elif command == "/price":
-                    d = analyze()
-                    send(chat_id,
-                         f"Price: {d['price']:.2f}\n"
-                         f"EMA20: {d['ema20']:.2f}\n"
-                         f"EMA50: {d['ema50']:.2f}\n"
-                         f"ATR: {d['atr']:.2f}\n"
-                         f"Signal: {d['signal'] or 'No new crossover'}")
-
-            d = analyze()
-            candle = d["time"]
-
-            if d["signal"] and candle != LAST_CANDLE:
-                message = signal_text(d)
-
-                for chat_id in CHAT_IDS:
-                    send(chat_id, message)
-
-                LAST_CANDLE = candle
-                LAST_SIGNAL = d["signal"]
-
-            time.sleep(60)
-
-        except Exception as error:
-            print("ERROR:", error)
-            time.sleep(15)
-
+            a = analyze(fetch_candles())
+            print(report(a))
+            if a["signal"]:
+                key = f"{a['signal']}|{a['candle_time']}"
+                if key != state.get("last_signal"):
+                    for chat_id in state["chat_ids"]:
+                        tg("sendMessage", {"chat_id": chat_id, "text": report(a)})
+                    state["last_signal"] = key
+                    save_state(state)
+        except Exception as exc:
+            print("Market/analyzer error:", exc)
+        time.sleep(POLL_SECONDS)
 
 if __name__ == "__main__":
     main()
