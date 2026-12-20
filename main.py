@@ -2,15 +2,14 @@ import os
 import json
 import requests
 import pandas as pd
-import yfinance as yf
+from datetime import datetime, timezone
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-SYMBOL = "XAUUSD=X"
+API_URL = "https://biquote.io/api/XAUUSD/ohlc?interval=15m&limit=100"
 STATE_FILE = "bot_state.json"
 
 def tg(method, payload):
     if not TOKEN:
-        print("TELEGRAM_BOT_TOKEN is not set")
         return None
     try:
         r = requests.post(
@@ -36,29 +35,37 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False)
 
 def fetch_candles():
-    df = yf.download(
-        SYMBOL, period="5d", interval="15m",
-        auto_adjust=False, progress=False
-    )
-    if df is None or df.empty:
+    response = requests.get(API_URL, timeout=20)
+    response.raise_for_status()
+    data = response.json()
+
+    bars = data.get("bars", [])
+    if not bars:
         raise RuntimeError("No market data returned")
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+    df = pd.DataFrame(bars)
+    df["openTime"] = pd.to_datetime(df["openTime"], utc=True)
 
-    df = df.dropna(subset=["High", "Low", "Close"])
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    df = df[df["isOpen"] == False]
+    df = df.sort_values("openTime").reset_index(drop=True)
+
     if len(df) < 60:
-        raise RuntimeError("Not enough candle data")
+        raise RuntimeError("Not enough closed candles")
+
+    age = (datetime.now(timezone.utc) - df.iloc[-1]["openTime"]).total_seconds() / 60
+    if age > 40:
+        raise RuntimeError(f"STALE DATA: last closed candle is {age:.0f} minutes old")
 
     return df
 
 def analyze(df):
-    # آخرین کندل در حال تشکیل حذف می‌شود
-    d = df.iloc[:-1].copy()
-
-    close = d["Close"].astype(float)
-    high = d["High"].astype(float)
-    low = d["Low"].astype(float)
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
 
     ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
@@ -70,18 +77,16 @@ def analyze(df):
     ], axis=1).max(axis=1)
 
     atr = float(tr.rolling(14).mean().iloc[-1])
-
     price = float(close.iloc[-1])
-    candle_open = float(d["Open"].iloc[-1])
-    candle_time = str(d.index[-1])
+    candle_open = float(df["open"].iloc[-1])
 
-    bullish = price > candle_open
-    bearish = price < candle_open
+    previous_high = float(high.iloc[-6:-1].max())
+    previous_low = float(low.iloc[-6:-1].min())
 
     signal = None
-    if bullish and ema20.iloc[-1] > ema50.iloc[-1]:
+    if price > candle_open and price > previous_high and ema20.iloc[-1] > ema50.iloc[-1]:
         signal = "BUY"
-    elif bearish and ema20.iloc[-1] < ema50.iloc[-1]:
+    elif price < candle_open and price < previous_low and ema20.iloc[-1] < ema50.iloc[-1]:
         signal = "SELL"
 
     entry = sl = tp1 = tp2 = None
@@ -101,13 +106,12 @@ def analyze(df):
     return {
         "price": price,
         "signal": signal,
-        "candle": "صعودی" if bullish else "نزولی" if bearish else "خنثی",
         "entry": entry,
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
         "atr": atr,
-        "candle_time": candle_time
+        "candle_time": str(df.iloc[-1]["openTime"])
     }
 
 def fmt(x):
@@ -118,10 +122,8 @@ def report(a):
         "طلای جهانی XAUUSD | کندل ۱۵ دقیقه\n"
         f"زمان کندل: {a['candle_time']}\n"
         f"قیمت: {fmt(a['price'])}\n"
-        f"جهت کندل: {a['candle']}\n"
         f"وضعیت: {a['signal'] or 'بدون تأیید خرید یا فروش'}"
     )
-
     if a["signal"]:
         msg += (
             f"\nورود: {fmt(a['entry'])}"
@@ -129,8 +131,7 @@ def report(a):
             f"\nهدف ۱: {fmt(a['tp1'])}"
             f"\nهدف ۲: {fmt(a['tp2'])}"
         )
-
-    msg += "\n\nمنبع قیمت Yahoo Finance است و ممکن است با هیواکس اختلاف داشته باشد. سیگنال تضمین سود نیست."
+    msg += "\n\nسیگنال تضمین سود نیست."
     return msg
 
 def main():
@@ -147,19 +148,25 @@ def main():
             if chat_id and chat_id not in state["chat_ids"]:
                 state["chat_ids"].append(chat_id)
 
-    a = analyze(fetch_candles())
-    print(report(a))
+    try:
+        df = fetch_candles()
+        a = analyze(df)
+        print(report(a))
 
-    # گزارش وضعیت آخرین کندل برای کاربران ثبت‌شده
-    key = a["candle_time"]
-    if key != state.get("last_candle"):
-        for chat_id in state["chat_ids"]:
-            tg("sendMessage", {
-                "chat_id": chat_id,
-                "text": report(a)
-            })
-        state["last_candle"] = key
-        save_state(state)
+        key = a["candle_time"]
+        if key != state.get("last_candle"):
+            for chat_id in state["chat_ids"]:
+                tg("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": report(a)
+                })
+            state["last_candle"] = key
+            save_state(state)
+
+    except Exception as exc:
+        print("Market data check:", exc)
+        if "STALE DATA" in str(exc):
+            print("No signal sent because market data is old.")
 
 if __name__ == "__main__":
     main()
