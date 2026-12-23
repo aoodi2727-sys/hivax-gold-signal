@@ -5,7 +5,7 @@ import pandas as pd
 from datetime import datetime, timezone
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-API_URL = "https://biquote.io/api/XAUUSD/ohlc?interval=15m&limit=100"
+API_URL = "https://biquote.io/api/XAUUSD/ohlc?interval=15m&limit=150"
 STATE_FILE = "bot_state.json"
 
 def tg(method, payload):
@@ -26,7 +26,10 @@ def tg(method, payload):
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
+            state.setdefault("chat_ids", [])
+            state.setdefault("last_candle", None)
+            return state
     except Exception:
         return {"chat_ids": [], "last_candle": None}
 
@@ -51,23 +54,59 @@ def fetch_candles():
 
     df = df.dropna(subset=["open", "high", "low", "close"])
     df = df[df["isOpen"] == False]
-    df = df.sort_values("openTime").reset_index(drop=True)
+    df = df.sort_values("openTime")
+    df = df.drop_duplicates(subset=["openTime"])
+    df = df.reset_index(drop=True)
 
     if len(df) < 60:
         raise RuntimeError("Not enough closed candles")
 
-    age = (datetime.now(timezone.utc) - df.iloc[-1]["openTime"]).total_seconds() / 60
-    if age > 40:
-        raise RuntimeError(f"STALE DATA: last closed candle is {age:.0f} minutes old")
+    age = (
+        datetime.now(timezone.utc) -
+        df.iloc[-1]["openTime"]
+    ).total_seconds() / 60
+
+    if age > 40 or age < -5:
+        raise RuntimeError(
+            f"STALE OR INVALID DATA: candle age {age:.0f} minutes"
+        )
 
     return df
+
+def find_swings(df):
+    highs = df["high"].tolist()
+    lows = df["low"].tolist()
+
+    swing_highs = []
+    swing_lows = []
+
+    for i in range(2, len(df) - 2):
+        if (
+            highs[i] > highs[i-1]
+            and highs[i] > highs[i-2]
+            and highs[i] > highs[i+1]
+            and highs[i] > highs[i+2]
+        ):
+            swing_highs.append((i, float(highs[i])))
+
+        if (
+            lows[i] < lows[i-1]
+            and lows[i] < lows[i-2]
+            and lows[i] < lows[i+1]
+            and lows[i] < lows[i+2]
+        ):
+            swing_lows.append((i, float(lows[i])))
+
+    if not swing_highs or not swing_lows:
+        raise RuntimeError("Confirmed swing levels not found")
+
+    return swing_highs[-1], swing_lows[-1]
 
 def analyze(df):
     close = df["close"].astype(float)
     high = df["high"].astype(float)
     low = df["low"].astype(float)
 
-    ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
 
     tr = pd.concat([
@@ -77,27 +116,49 @@ def analyze(df):
     ], axis=1).max(axis=1)
 
     atr = float(tr.rolling(14).mean().iloc[-1])
-    price = float(close.iloc[-1])
-    candle_open = float(df["open"].iloc[-1])
 
-    previous_high = float(high.iloc[-6:-1].max())
-    previous_low = float(low.iloc[-6:-1].min())
+    if pd.isna(atr) or atr <= 0:
+        raise RuntimeError("ATR unavailable")
+
+    last_high, last_low = find_swings(df)
+
+    price = float(close.iloc[-1])
+    previous_price = float(close.iloc[-2])
+    candle_open = float(df["open"].iloc[-1])
+    ema = float(ema50.iloc[-1])
+
+    resistance = last_high[1]
+    support = last_low[1]
 
     signal = None
-    if price > candle_open and price > previous_high and ema20.iloc[-1] > ema50.iloc[-1]:
+
+    if (
+        previous_price <= resistance
+        and price > resistance
+        and price > ema
+        and price > candle_open
+    ):
         signal = "BUY"
-    elif price < candle_open and price < previous_low and ema20.iloc[-1] < ema50.iloc[-1]:
+
+    elif (
+        previous_price >= support
+        and price < support
+        and price < ema
+        and price < candle_open
+    ):
         signal = "SELL"
 
     entry = sl = tp1 = tp2 = None
 
-    if signal and pd.notna(atr) and atr > 0:
+    if signal:
         entry = price
         risk = atr * 1.5
+
         if signal == "BUY":
             sl = entry - risk
             tp1 = entry + risk * 1.5
             tp2 = entry + risk * 2
+
         else:
             sl = entry + risk
             tp1 = entry - risk * 1.5
@@ -105,6 +166,9 @@ def analyze(df):
 
     return {
         "price": price,
+        "ema50": ema,
+        "support": support,
+        "resistance": resistance,
         "signal": signal,
         "entry": entry,
         "sl": sl,
@@ -122,8 +186,12 @@ def report(a):
         "طلای جهانی XAUUSD | کندل ۱۵ دقیقه\n"
         f"زمان کندل: {a['candle_time']}\n"
         f"قیمت: {fmt(a['price'])}\n"
+        f"EMA50: {fmt(a['ema50'])}\n"
+        f"آخرین سقف معتبر: {fmt(a['resistance'])}\n"
+        f"آخرین کف معتبر: {fmt(a['support'])}\n"
         f"وضعیت: {a['signal'] or 'بدون تأیید خرید یا فروش'}"
     )
+
     if a["signal"]:
         msg += (
             f"\nورود: {fmt(a['entry'])}"
@@ -131,6 +199,7 @@ def report(a):
             f"\nهدف ۱: {fmt(a['tp1'])}"
             f"\nهدف ۲: {fmt(a['tp2'])}"
         )
+
     msg += "\n\nسیگنال تضمین سود نیست."
     return msg
 
@@ -141,32 +210,31 @@ def main():
     state = load_state()
 
     updates = tg("getUpdates", {"timeout": 1})
+
     if updates and updates.get("ok"):
         for update in updates.get("result", []):
             message = update.get("message", {})
             chat_id = message.get("chat", {}).get("id")
+
             if chat_id and chat_id not in state["chat_ids"]:
                 state["chat_ids"].append(chat_id)
 
-    try:
-        df = fetch_candles()
-        a = analyze(df)
-        print(report(a))
+    df = fetch_candles()
+    a = analyze(df)
 
-        key = a["candle_time"]
-        if key != state.get("last_candle"):
-            for chat_id in state["chat_ids"]:
-                tg("sendMessage", {
-                    "chat_id": chat_id,
-                    "text": report(a)
-                })
-            state["last_candle"] = key
-            save_state(state)
+    print(report(a))
 
-    except Exception as exc:
-        print("Market data check:", exc)
-        if "STALE DATA" in str(exc):
-            print("No signal sent because market data is old.")
+    key = a["candle_time"]
+
+    if key != state.get("last_candle"):
+        for chat_id in state["chat_ids"]:
+            tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": report(a)
+            })
+
+        state["last_candle"] = key
+        save_state(state)
 
 if __name__ == "__main__":
     main()
